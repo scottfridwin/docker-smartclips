@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/scottfridwin/docker-smartclips/internal/layout"
 )
 
 func mediaRoot(t *testing.T) string {
@@ -26,6 +28,27 @@ func mediaRoot(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return root
+}
+
+func TestValidateMultipart(t *testing.T) {
+	root := mediaRoot(t)
+	c := Clip{Input: "Movies/A/a.mkv", Output: "Parts", Start: 20, End: 25,
+		Segments: []layout.TimeRange{{Start: 0, End: 5}, {Start: 0, End: 5}}}
+	if err := Validate([]Clip{c}, root); err != nil {
+		t.Fatalf("reordered and repeated parts rejected: %v", err)
+	}
+	c.Segments[0].End = 0
+	if err := Validate([]Clip{c}, root); err == nil || !strings.Contains(err.Error(), "part 2") {
+		t.Errorf("invalid part accepted: %v", err)
+	}
+	c.Segments = []layout.TimeRange{{Start: 0, End: MaxClipSeconds}}
+	if err := Validate([]Clip{c}, root); err == nil || !strings.Contains(err.Error(), "6 hours") {
+		t.Errorf("combined duration accepted: %v", err)
+	}
+	c.Segments = make([]layout.TimeRange, MaxClipParts)
+	if err := Validate([]Clip{c}, root); err == nil || !strings.Contains(err.Error(), "at most 100 parts") {
+		t.Errorf("too many parts accepted: %v", err)
+	}
 }
 
 func TestResolveInput(t *testing.T) {

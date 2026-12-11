@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,15 +22,24 @@ import (
 // MaxClipSeconds bounds a single clip's length.
 const MaxClipSeconds = 6 * 3600
 
+// MaxClipParts bounds the work required to build a single clip.
+const MaxClipParts = 100
+
 // Clip is one clip definition.
 type Clip struct {
-	Input    string         `json:"input"`
-	Output   string         `json:"output"`
-	Start    float64        `json:"start"`
-	End      float64        `json:"end"`
-	Group    string         `json:"group,omitempty"`
-	NfoType  string         `json:"nfo_type,omitempty"`
-	Metadata map[string]any `json:"metadata,omitempty"`
+	Input    string             `json:"input"`
+	Output   string             `json:"output"`
+	Start    float64            `json:"start"`
+	End      float64            `json:"end"`
+	Segments []layout.TimeRange `json:"segments,omitempty"`
+	Group    string             `json:"group,omitempty"`
+	NfoType  string             `json:"nfo_type,omitempty"`
+	Metadata map[string]any     `json:"metadata,omitempty"`
+}
+
+// Ranges returns the initial range followed by the additional segments, in playback order.
+func (c Clip) Ranges() []layout.TimeRange {
+	return append([]layout.TimeRange{{Start: c.Start, End: c.End}}, c.Segments...)
 }
 
 // Path is the clip's slash-separated path below the mount, without extension.
@@ -164,9 +174,18 @@ func Validate(clips []Clip, mediaRoot string) error {
 		} else {
 			seen[strings.ToLower(c.Path())] = i
 		}
-		if c.Start < 0 || c.End <= c.Start {
-			add("end (%.3f) must be after start (%.3f), and start must not be negative", c.End, c.Start)
-		} else if c.End-c.Start > MaxClipSeconds {
+		if len(c.Segments)+1 > MaxClipParts {
+			add("clips can have at most %d parts", MaxClipParts)
+		}
+		var duration float64
+		for part, r := range c.Ranges() {
+			if math.IsNaN(r.Start) || math.IsInf(r.Start, 0) || math.IsNaN(r.End) || math.IsInf(r.End, 0) || r.Start < 0 || r.End <= r.Start {
+				add("part %d: end (%.3f) must be after start (%.3f), and start must not be negative", part+1, r.End, r.Start)
+			} else {
+				duration += r.End - r.Start
+			}
+		}
+		if duration > MaxClipSeconds {
 			add("clips can be at most %d hours long", MaxClipSeconds/3600)
 		}
 		if _, err := ResolveInput(mediaRoot, c.Input); err != nil {

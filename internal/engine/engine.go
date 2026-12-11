@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -49,12 +51,13 @@ const (
 
 // Status is one clip's state, as written to status.json for the UI.
 type Status struct {
-	State       string  `json:"state"`
-	Kind        string  `json:"kind,omitempty"`
-	Error       string  `json:"error,omitempty"`
-	ActualStart float64 `json:"actual_start"`
-	ActualEnd   float64 `json:"actual_end"`
-	Size        int64   `json:"size,omitempty"`
+	State        string             `json:"state"`
+	Kind         string             `json:"kind,omitempty"`
+	Error        string             `json:"error,omitempty"`
+	ActualStart  float64            `json:"actual_start"`
+	ActualEnd    float64            `json:"actual_end"`
+	ActualRanges []layout.TimeRange `json:"actual_ranges,omitempty"`
+	Size         int64              `json:"size,omitempty"`
 	// Source is the file in use, relative to the media folder; it differs from the clip's
 	// input when the configured file was replaced by an upgrade.
 	Source string `json:"source,omitempty"`
@@ -114,7 +117,11 @@ func (e *Engine) remuxPath(key string) string {
 func (e *Engine) StatusPath() string { return filepath.Join(e.opt.CacheDir, "status.json") }
 
 func clipKey(c config.Clip, origin layout.FileID) string {
-	b, _ := json.Marshal([]any{layout.FormatVersion, origin, c.Start, c.End, c.Output})
+	values := []any{layout.FormatVersion, origin, c.Start, c.End, c.Output}
+	if len(c.Segments) > 0 {
+		values = append(values, c.Segments)
+	}
+	b, _ := json.Marshal(values)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:16])
 }
@@ -240,7 +247,7 @@ func (e *Engine) dataValid(l *layout.Layout) bool {
 
 func (e *Engine) statusOf(l *layout.Layout) Status {
 	return Status{State: StateReady, Kind: l.Kind, ActualStart: l.ActualStart, ActualEnd: l.ActualEnd, Size: l.Size,
-		Source: config.Relative(e.opt.MediaRoot, l.Origin.Path)}
+		ActualRanges: l.ActualRanges, Source: config.Relative(e.opt.MediaRoot, l.Origin.Path)}
 }
 
 func (e *Engine) publish(path string, st *clipState) {
@@ -276,6 +283,15 @@ func (e *Engine) Start(ctx context.Context) {
 			_ = os.Remove(t)
 		}
 	}
+	if entries, err := os.ReadDir(filepath.Join(e.opt.CacheDir, "remux")); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() && tempPartsName.MatchString(ent.Name()) {
+				if err := os.RemoveAll(filepath.Join(e.opt.CacheDir, "remux", ent.Name())); err != nil {
+					e.log.Warn("remove interrupted remux parts", "dir", ent.Name(), "err", err)
+				}
+			}
+		}
+	}
 	e.mu.Lock()
 	e.started = true
 	e.mu.Unlock()
@@ -284,6 +300,8 @@ func (e *Engine) Start(ctx context.Context) {
 	}
 	go e.housekeeping(ctx)
 }
+
+var tempPartsName = regexp.MustCompile(`^\.[0-9a-f]{32}-[0-9]+$`)
 
 func (e *Engine) housekeeping(ctx context.Context) {
 	statusTick := time.NewTicker(time.Second)
@@ -398,6 +416,9 @@ func (e *Engine) build(ctx context.Context, c config.Clip, input, key string) (*
 		if err == nil {
 			l.Kind, l.Data, l.Parts = layout.KindMKV, origin, clip.Parts
 			l.ActualStart, l.ActualEnd = clip.ActualStart, clip.ActualEnd
+			if len(c.Segments) > 0 {
+				l.ActualRanges = clip.ActualRanges
+			}
 			if err := l.Finalize(); err != nil {
 				return nil, err
 			}
@@ -413,7 +434,7 @@ func buildMKV(f *os.File, size int64, c config.Clip) (*mkv.Clip, error) {
 	if err != nil {
 		return nil, err
 	}
-	return src.BuildClip(f, c.Start, c.End, c.Output)
+	return src.BuildClips(f, c.Ranges(), c.Output)
 }
 
 func (e *Engine) remux(ctx context.Context, c config.Clip, input, key string, l *layout.Layout) (*layout.Layout, error) {
@@ -422,6 +443,35 @@ func (e *Engine) remux(ctx context.Context, c config.Clip, input, key string, l 
 	defer func() { _ = os.Remove(tmp) }()
 	ctx, cancel := context.WithTimeout(ctx, e.opt.RemuxTimeout)
 	defer cancel()
+	if len(c.Segments) > 0 {
+		actual, err := e.remuxParts(ctx, c, input, tmp, key)
+		if err != nil {
+			return nil, err
+		}
+		l.ActualRanges = actual
+	} else if err := e.remuxRange(ctx, c, input, tmp); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmp, out); err != nil {
+		return nil, err
+	}
+	data, err := layout.Stat(out)
+	if err != nil {
+		return nil, err
+	}
+	l.Kind, l.Data = layout.KindRemux, data
+	l.ActualStart, l.ActualEnd = c.Start, c.End
+	if len(l.ActualRanges) > 0 {
+		l.ActualStart, l.ActualEnd = l.ActualRanges[0].Start, l.ActualRanges[0].End
+	}
+	l.Parts = []layout.Part{layout.Range(0, data.Size)}
+	if err := l.Finalize(); err != nil {
+		return nil, err
+	}
+	return l, l.Save(e.indexPath(key))
+}
+
+func (e *Engine) remuxRange(ctx context.Context, c config.Clip, input, tmp string) error {
 	run := func(subs bool) error {
 		args := []string{"-nostdin", "-hide_banner", "-loglevel", "error",
 			"-ss", fmt.Sprintf("%.3f", c.Start), "-i", input,
@@ -444,23 +494,101 @@ func (e *Engine) remux(ctx context.Context, c config.Clip, input, key string, l 
 		// Some subtitle formats (e.g. mov_text) can't be stream-copied into Matroska.
 		e.log.Warn("remux with subtitles failed; retrying without", "clip", c.Path(), "err", err)
 		if err := run(false); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	if err := os.Rename(tmp, out); err != nil {
-		return nil, err
-	}
-	data, err := layout.Stat(out)
+	return nil
+}
+
+func (e *Engine) remuxParts(ctx context.Context, c config.Clip, input, output, key string) ([]layout.TimeRange, error) {
+	dir, err := os.MkdirTemp(filepath.Join(e.opt.CacheDir, "remux"), "."+key+"-")
 	if err != nil {
 		return nil, err
 	}
-	l.Kind, l.Data = layout.KindRemux, data
-	l.ActualStart, l.ActualEnd = c.Start, c.End
-	l.Parts = []layout.Part{layout.Range(0, data.Size)}
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			e.log.Warn("remove temporary remux parts", "dir", dir, "err", err)
+		}
+	}()
+	source := filepath.Join(dir, "source.mkv")
+	run := func(subs bool) error {
+		args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-i", input, "-map", "0:v", "-map", "0:a?"}
+		if subs {
+			args = append(args, "-map", "0:s?")
+		}
+		args = append(args, "-c", "copy", "-f", "matroska", "-y", source)
+		return e.runFFmpeg(ctx, args)
+	}
+	if err := run(true); err != nil {
+		e.log.Warn("multipart remux with subtitles failed; retrying without", "clip", c.Path(), "err", err)
+		if err := run(false); err != nil {
+			return nil, err
+		}
+	}
+	f, err := os.Open(source)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	src, err := mkv.Open(f, info.Size())
+	if err != nil {
+		return nil, fmt.Errorf("index remuxed source: %w", err)
+	}
+	clip, err := src.BuildClips(f, c.Ranges(), c.Output)
+	if err != nil {
+		return nil, err
+	}
+	l := &layout.Layout{Data: layout.FileID{Size: info.Size()}, Parts: clip.Parts}
 	if err := l.Finalize(); err != nil {
 		return nil, err
 	}
-	return l, l.Save(e.indexPath(key))
+	out, err := os.OpenFile(output, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	copyErr := func() error {
+		for _, part := range l.Parts {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if part.Data != nil {
+				if _, err := out.Write(part.Data); err != nil {
+					return err
+				}
+			} else {
+				n, err := io.Copy(out, io.NewSectionReader(f, part.Off, part.Len))
+				if err != nil {
+					return err
+				}
+				if n != part.Len {
+					return io.ErrUnexpectedEOF
+				}
+			}
+		}
+		return nil
+	}()
+	closeErr := out.Close()
+	if copyErr != nil {
+		return nil, copyErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return clip.ActualRanges, nil
+}
+
+func (e *Engine) runFFmpeg(ctx context.Context, args []string) error {
+	cmd := exec.CommandContext(ctx, e.opt.FFmpeg, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 // Invalidate is called when a served clip's data file no longer matches its layout.

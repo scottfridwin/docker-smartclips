@@ -1,13 +1,16 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -206,6 +209,110 @@ func TestFollowsQualityUpgrade(t *testing.T) {
 	eng.mu.Unlock()
 	if st.Source != "Movie (2020) - [Bluray-2160p].mkv" || st.State != StateReady {
 		t.Errorf("status %+v", st)
+	}
+}
+
+func TestMultipartBuildAndCache(t *testing.T) {
+	e := setup(t)
+	sink := newSink()
+	eng := e.engine(sink)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng.Start(ctx)
+	c := config.Clip{Input: "sample.mkv", Output: "Parts", Start: 0, End: 5,
+		Segments: []layout.TimeRange{{Start: 15, End: 20}}}
+	eng.Apply(file(c))
+	first := sink.waitFor(t, "Parts", func(l *layout.Layout) bool { return l != nil })
+	if first.Kind != layout.KindMKV || len(first.ActualRanges) != 2 || first.ActualRanges[1].Start != 14 {
+		t.Fatalf("multipart layout: %+v", first)
+	}
+	sink2 := newSink()
+	e.engine(sink2).Apply(file(c))
+	if got := sink2.get("Parts"); got == nil || got.Built != first.Built || len(got.ActualRanges) != 2 {
+		t.Fatalf("multipart layout not reused: %+v", got)
+	}
+	c.Segments = []layout.TimeRange{{Start: 21, End: 25}}
+	eng.Apply(file(c))
+	next := sink.waitFor(t, "Parts", func(l *layout.Layout) bool {
+		return l != nil && len(l.ActualRanges) == 2 && l.ActualRanges[1].Start == 20
+	})
+	if next.Built == first.Built {
+		t.Fatal("changing a part reused the old layout")
+	}
+}
+
+func TestRemuxMultipart(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	e := setup(t)
+	mp4 := filepath.Join(e.media, "sample.mp4")
+	if out, err := exec.Command(ffmpeg, "-v", "error", "-i", filepath.Join(e.media, "sample.mkv"),
+		"-map", "0:v", "-map", "0:a", "-c", "copy", "-tag:v", "hvc1", mp4).CombinedOutput(); err != nil {
+		t.Fatalf("making mp4: %v %s", err, out)
+	}
+	eng := e.engine(newSink())
+	if err := os.MkdirAll(filepath.Join(e.cache, "index"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(e.cache, "remux"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := config.Clip{Input: "sample.mp4", Output: "Parts", Start: 0, End: 5,
+		Segments: []layout.TimeRange{{Start: 14, End: 20}}}
+	origin, err := layout.Stat(mp4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := eng.build(context.Background(), c, mp4, clipKey(c, origin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.Kind != layout.KindRemux {
+		t.Fatalf("kind %s", l.Kind)
+	}
+	if out, err := exec.Command(ffmpeg, "-v", "error", "-xerror", "-i", l.Data.Path, "-map", "0:v", "-map", "0:a", "-f", "null", "-").CombinedOutput(); err != nil {
+		t.Fatalf("decode: %v %s", err, out)
+	}
+	hashes := func(path string, at string, frames string) []byte {
+		t.Helper()
+		out, err := exec.Command(ffmpeg, "-v", "error", "-ss", at, "-i", path, "-map", "0:v", "-frames:v", frames, "-fps_mode", "passthrough", "-f", "framemd5", "-").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sums [][]byte
+		for _, line := range bytes.Split(out, []byte("\n")) {
+			if f := bytes.Split(line, []byte(",")); len(line) > 0 && line[0] != '#' && len(f) == 6 {
+				sums = append(sums, bytes.TrimSpace(f[5]))
+			}
+		}
+		return bytes.Join(sums, nil)
+	}
+	all := hashes(l.Data.Path, "0", "1000")
+	source := hashes(mp4, "0", "1000")
+	if len(source) < 360*32 {
+		t.Fatal("source has too few frames")
+	}
+	first := source[12*32 : 24*32]
+	second := source[348*32 : 360*32]
+	if a, b := bytes.Index(all, first), bytes.Index(all, second); len(first) == 0 || len(second) == 0 || a < 0 || b <= a {
+		t.Errorf("remuxed video does not contain both source parts in order")
+	}
+	if bytes.Contains(all, source[192*32:204*32]) {
+		t.Error("remuxed video contains frames from the excluded middle")
+	}
+	var duration float64
+	for _, r := range l.ActualRanges {
+		duration += r.End - r.Start
+	}
+	// B-frame decode order can drop a few frames at each end.
+	if frames := float64(len(all) / 32); math.Abs(frames-duration*24) > 8 {
+		t.Errorf("decoded %.0f frames, expected about %.0f", frames, duration*24)
+	}
+	c.Segments[0] = layout.TimeRange{Start: 99, End: 100}
+	if _, err := eng.build(context.Background(), c, mp4, clipKey(c, origin)); err == nil || !strings.Contains(err.Error(), "part 2") {
+		t.Errorf("empty part should fail: %v", err)
 	}
 }
 
