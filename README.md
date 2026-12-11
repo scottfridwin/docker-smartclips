@@ -31,8 +31,12 @@ re-encoded, copied or generated when the clip is opened.
 - **Keyframe starts** — a byte-range clip starts at the last keyframe at or before the requested
   start (up to one GOP earlier; about 10 s for typical encodes). The UI shows the real start and can
   snap to keyframes. Ends are cut at the requested time.
+- **Multipart clips** — join up to 100 ranges from the same source, in any order. Each part starts
+  at its preceding keyframe; the resulting joins are not frame-exact.
 - **Non-Matroska sources** (MP4, AVI, TS, ...) work too, but each clip is remuxed into the cache
-  once, ahead of time, so it uses disk space equal to the clip.
+  once, ahead of time, so it uses disk space equal to the clip. Multipart clips must first remux
+  the entire source to a temporary file in the cache, requiring additional space roughly equal to
+  the source size while building.
 - **Hot reload** — edit `clips.json` (or use the UI) and clips appear, change or disappear within a
   second; unchanged clips are left alone. If a source file is replaced (for example by a transcode),
   its clips are rebuilt automatically.
@@ -140,12 +144,20 @@ proxy (the API can change which media files are exposed as clips).
 | `input` | Source file, relative to the media folder (absolute paths must be inside it). |
 | `output` | File name without extension. `.mkv` is added. |
 | `start`, `end` | Seconds (decimals allowed). Clips can be at most 6 hours long. |
+| `segments` | Optional additional `{"start": ..., "end": ...}` ranges from the same input, played in array order after the first range. Up to 100 parts total; the 6-hour limit applies to their combined requested duration. |
 | `group` | Optional folder path, using `/` between folders. |
 | `nfo_type` | Optional NFO root element: `movie`, `episodedetails` or `musicvideo`. |
 | `metadata` | Optional object written to `<output>.nfo`. Strings, numbers and booleans become elements, arrays repeat the element, and nested objects nest (for example `"actor": [{"name": "X", "role": "Y"}]`). Keys must be valid XML names. |
 
 Invalid clips (unsafe names, paths outside the media folder, missing files, bad times) are skipped
 and reported in the log and the UI; the rest are served.
+
+For example, `"start": 0, "end": 30, "segments": [{"start": 1800, "end": 1830}]`
+plays the opening and then the middle range. Parts may overlap or repeat. The UI can add, remove,
+reorder and preview individual parts. Each part starts at a preceding keyframe, so the actual
+duration can exceed the requested total. With a remuxed source, timestamps may shift slightly;
+subtitle tracks that cannot be copied to Matroska are omitted as with ordinary remuxes. Update
+both the mount and UI services before saving multipart clips: older versions reject `segments`.
 
 ### Quality upgrades
 

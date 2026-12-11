@@ -239,6 +239,105 @@ func TestBuildClipErrors(t *testing.T) {
 	}
 }
 
+func TestBuildClips(t *testing.T) {
+	data, src := openFixture(t)
+	ranges := []layout.TimeRange{{Start: 0, End: 5}, {Start: 15, End: 20}, {Start: 2.2, End: 4}, {Start: 2.2, End: 4}}
+	c, err := src.BuildClips(bytes.NewReader(data), ranges, "Parts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ActualRanges) != len(ranges) {
+		t.Fatalf("actual ranges: %+v", c.ActualRanges)
+	}
+	clip := materialize(t, data, c)
+	got := readBack(t, clip)
+	var duration float64
+	for i, r := range c.ActualRanges {
+		if r.Start > ranges[i].Start || r.End != ranges[i].End {
+			t.Errorf("part %d actual range %+v", i+1, r)
+		}
+		duration += r.End - r.Start
+	}
+	if math.Abs(got.src.DurationSeconds()-duration) > 0.001 {
+		t.Errorf("duration %.3f, want %.3f", got.src.DurationSeconds(), duration)
+	}
+	clusterOffsets := map[int64]bool{}
+	for i, cl := range got.clusters {
+		clusterOffsets[cl.off] = true
+		if i > 0 && cl.timestamp < got.clusters[i-1].timestamp {
+			t.Errorf("cluster %d is out of order", i)
+		}
+	}
+	for i, cue := range got.src.Cues {
+		if !clusterOffsets[cue.ClusterOff] || (i > 0 && cue.Time < got.src.Cues[i-1].Time) {
+			t.Errorf("invalid cue %+v", cue)
+		}
+	}
+
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	path := filepath.Join(t.TempDir(), "parts.mkv")
+	if err := os.WriteFile(path, clip, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(ffmpeg, "-v", "error", "-xerror", "-i", path, "-map", "0:v", "-map", "0:a", "-f", "null", "-").CombinedOutput(); err != nil {
+		t.Fatalf("decode: %v\n%s", err, out)
+	}
+	hash := func(file string, at float64) []byte {
+		t.Helper()
+		out, err := exec.Command(ffmpeg, "-v", "error", "-ss", strconv.FormatFloat(at, 'f', 3, 64),
+			"-i", file, "-map", "0:v", "-frames:v", "12", "-f", "framemd5", "-").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sums [][]byte
+		for _, line := range bytes.Split(out, []byte("\n")) {
+			if f := bytes.Split(line, []byte(",")); len(line) > 0 && line[0] != '#' && len(f) == 6 {
+				sums = append(sums, bytes.TrimSpace(f[5]))
+			}
+		}
+		return bytes.Join(sums, nil)
+	}
+	var offset float64
+	for i, r := range c.ActualRanges {
+		if got, want := hash(path, offset+0.5), hash("../../testdata/sample.mkv", r.Start+0.5); len(got) == 0 || !bytes.Equal(got, want) {
+			t.Errorf("part %d frames differ from source", i+1)
+		}
+		offset += r.End - r.Start
+	}
+	allFrames := func(file string) [][]byte {
+		t.Helper()
+		out, err := exec.Command(ffmpeg, "-v", "error", "-i", file, "-map", "0:v", "-fps_mode", "passthrough", "-f", "framemd5", "-").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sums [][]byte
+		for _, line := range bytes.Split(out, []byte("\n")) {
+			if f := bytes.Split(line, []byte(",")); len(line) > 0 && line[0] != '#' && len(f) == 6 {
+				sums = append(sums, bytes.TrimSpace(f[5]))
+			}
+		}
+		return sums
+	}
+	joined := bytes.Join(allFrames(path), nil)
+	source := allFrames("../../testdata/sample.mkv")
+	offsetBytes := 0
+	for i, r := range c.ActualRanges {
+		frame := int((r.Start + 0.5) * 24)
+		if frame+12 > len(source) {
+			t.Fatalf("part %d is past source frames", i+1)
+		}
+		pos := bytes.Index(joined[offsetBytes:], bytes.Join(source[frame:frame+12], nil))
+		if pos < 0 {
+			t.Errorf("part %d missing source frames during continuous playback", i+1)
+			break
+		}
+		offsetBytes += pos + 12*32
+	}
+}
+
 func TestOpenRejects(t *testing.T) {
 	data, _ := openFixture(t)
 	cases := map[string][]byte{

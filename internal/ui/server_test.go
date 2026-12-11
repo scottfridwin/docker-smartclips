@@ -68,7 +68,7 @@ func TestClipsRoundTrip(t *testing.T) {
 		t.Fatalf("initial GET: %d %v", resp.StatusCode, got)
 	}
 	version := got["version"].(string)
-	body := `{"version":"` + version + `","clips":[{"input":"Movies/Sample (2024)/sample.mkv","output":"Clip","start":2,"end":8}]}`
+	body := `{"version":"` + version + `","clips":[{"input":"Movies/Sample (2024)/sample.mkv","output":"Clip","start":2,"end":8,"segments":[{"start":15,"end":20}]}]}`
 	resp, got = do(t, "PUT", srv.URL+"/api/clips", body, jsonHeader)
 	if resp.StatusCode != 200 {
 		t.Fatalf("PUT: %d %v", resp.StatusCode, got)
@@ -76,6 +76,9 @@ func TestClipsRoundTrip(t *testing.T) {
 	f, err := config.Load(cfg)
 	if err != nil || len(f.Clips) != 1 || f.Version != got["version"] {
 		t.Fatalf("saved file: %+v %v", f, err)
+	}
+	if len(f.Clips[0].Segments) != 1 || f.Clips[0].Segments[0].Start != 15 {
+		t.Fatalf("segments not saved: %+v", f.Clips[0])
 	}
 	// Saving again with the stale version is a conflict.
 	resp, _ = do(t, "PUT", srv.URL+"/api/clips", body, jsonHeader)

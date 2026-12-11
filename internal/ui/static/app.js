@@ -11,6 +11,8 @@ const state = {
   probe: null,      // {path, duration, keyframes, byte_range, note, resolved}
   probeError: '',
   dirty: false,
+  ranges: [],
+  rangeIndex: 0,
 };
 
 // ---------- helpers ----------
@@ -159,15 +161,18 @@ function render() {
     .sort((a, b) => clipPath(a.c).localeCompare(clipPath(b.c)));
   for (const { c, i } of rows) {
     const st = state.status[clipPath(c)];
-    const actual = st && st.state === 'ready' && st.actual_start != null && Math.abs(st.actual_start - c.start) > 0.01
-      ? el('div', { class: 'group', textContent: `starts at ${formatTime(st.actual_start)} (keyframe)` }) : null;
+    const ranges = [{ start: c.start, end: c.end }, ...(c.segments || [])];
+    const actualRanges = st && st.actual_ranges ? st.actual_ranges : (st && ranges.length === 1 ? [{ start: st.actual_start }] : []);
+    const actual = st && st.state === 'ready' && state.saved[i] === JSON.stringify(c) ? actualRanges
+      .map((r, n) => ranges[n] && Number.isFinite(r.start) && Math.abs(r.start - ranges[n].start) > 0.01
+        ? el('div', { class: 'group', textContent: `${ranges.length > 1 ? `part ${n + 1} ` : ''}starts at ${formatTime(r.start)} (keyframe)` }) : null) : [];
     const upgraded = st && st.source && st.source !== c.input.replace(/^\/+/, '') && !c.input.endsWith(`/${st.source}`)
       ? el('div', { class: 'group warn', textContent: `file replaced; using ${st.source.split('/').pop()}` }) : null;
     const tr = el('tr', { class: state.saved[i] !== JSON.stringify(c) ? 'changed' : '' },
       el('td', {}, el('div', { textContent: c.output }), c.group ? el('div', { class: 'group', textContent: c.group }) : null),
       el('td', { class: 'source' }, c.input, upgraded),
-      el('td', {}, formatTime(c.start), actual),
-      el('td', { textContent: formatTime(c.end - c.start) }),
+      el('td', {}, formatTime(c.start), ranges.length > 1 ? el('div', { class: 'group', textContent: `${ranges.length} parts` }) : null, ...actual),
+      el('td', { textContent: formatTime(ranges.reduce((total, r) => total + r.end - r.start, 0)) }),
       el('td', {}, statusBadge(c, i), st && st.size ? el('div', { class: 'group', textContent: formatBytes(st.size) }) : null,
         st && st.error ? el('div', { class: 'error', textContent: st.error }) : null),
       el('td', {}, el('button', { textContent: 'Edit', on: { click: () => openEditor(i) } })));
@@ -183,8 +188,10 @@ function openEditor(i) {
   const c = i >= 0 ? state.clips[i] : { input: '', output: '', start: 0, end: 0 };
   $('editor-title').textContent = i >= 0 ? 'Edit clip' : 'New clip';
   $('f-input').value = c.input || '';
-  $('f-start').value = i >= 0 ? formatTime(c.start) : '';
-  $('f-end').value = i >= 0 ? formatTime(c.end) : '';
+  state.ranges = i >= 0 ? [{ start: formatTime(c.start), end: formatTime(c.end) },
+    ...(c.segments || []).map((r) => ({ start: formatTime(r.start), end: formatTime(r.end) }))] : [{ start: '', end: '' }];
+  state.rangeIndex = 0;
+  showRange();
   $('f-output').value = c.output || '';
   $('f-group').value = c.group || '';
   $('f-nfotype').value = c.nfo_type || '';
@@ -199,6 +206,42 @@ function openEditor(i) {
   updateTimes();
   $('editor').showModal();
   if (c.input) probe();
+}
+
+function renderRanges() {
+  const select = $('f-part');
+  select.replaceChildren(...state.ranges.map((r, i) => el('option', {
+    value: String(i), textContent: `Part ${i + 1}: ${r.start || '…'} – ${r.end || '…'}`,
+  })));
+  select.value = String(state.rangeIndex);
+  $('btn-remove-part').disabled = state.ranges.length === 1;
+  $('btn-part-up').disabled = state.rangeIndex === 0;
+  $('btn-part-down').disabled = state.rangeIndex === state.ranges.length - 1;
+  $('btn-add-part').disabled = state.ranges.length >= 100;
+}
+
+function showRange() {
+  const r = state.ranges[state.rangeIndex];
+  $('preview').hidden = true;
+  $('preview').removeAttribute('src');
+  $('f-start').value = r.start;
+  $('f-end').value = r.end;
+  renderRanges();
+  updateTimes();
+}
+
+function changeTime() {
+  state.ranges[state.rangeIndex] = { start: $('f-start').value, end: $('f-end').value };
+  renderRanges();
+  updateTimes();
+}
+
+function moveRange(dir) {
+  const next = state.rangeIndex + dir;
+  if (next < 0 || next >= state.ranges.length) return;
+  [state.ranges[state.rangeIndex], state.ranges[next]] = [state.ranges[next], state.ranges[state.rangeIndex]];
+  state.rangeIndex = next;
+  showRange();
 }
 
 async function probe() {
@@ -216,7 +259,7 @@ async function probe() {
     $('probe-info').textContent = (p.resolved ? `This file was replaced; clips use ${p.resolved}. ` : '')
       + `Length ${formatTime(p.duration)}. ` + (p.byte_range
       ? `Clips are served straight from this file (no extra disk space); ${kf} keyframes.`
-      : (p.note || ''));
+      : `${p.note || 'Clips are copied into the cache.'} Multipart clips also need temporary space for the whole source.`);
   } catch (e) {
     if ($('f-input').value.trim() !== path) return;
     state.probeError = e.message;
@@ -304,7 +347,7 @@ function stepKeyframe(dir) {
   const i = kf.indexOf(base);
   const next = kf[Math.min(kf.length - 1, Math.max(0, i + dir))];
   $('f-start').value = formatTime(next);
-  updateTimes();
+  changeTime();
 }
 
 function preview(which) {
@@ -325,18 +368,22 @@ function preview(which) {
 }
 
 function readEditor() {
+  const ranges = state.ranges.map((r) => ({ start: parseTime(r.start), end: parseTime(r.end) }));
   const clip = {
     input: $('f-input').value.trim(),
     output: $('f-output').value.trim(),
-    start: parseTime($('f-start').value),
-    end: parseTime($('f-end').value),
+    start: ranges[0].start,
+    end: ranges[0].end,
   };
   const errors = [];
   if (!clip.input) errors.push('Choose a source video.');
   if (!clip.output) errors.push('Enter a name.');
-  if (!Number.isFinite(clip.start)) errors.push('Start is not a valid time.');
-  if (!Number.isFinite(clip.end)) errors.push('End is not a valid time.');
-  if (Number.isFinite(clip.start) && Number.isFinite(clip.end) && clip.end <= clip.start) errors.push('End must be after the start.');
+  ranges.forEach((r, i) => {
+    if (!Number.isFinite(r.start)) errors.push(`Part ${i + 1}: start is not a valid time.`);
+    if (!Number.isFinite(r.end)) errors.push(`Part ${i + 1}: end is not a valid time.`);
+    if (Number.isFinite(r.start) && Number.isFinite(r.end) && r.end <= r.start) errors.push(`Part ${i + 1}: end must be after the start.`);
+  });
+  if (ranges.length > 1) clip.segments = ranges.slice(1);
   const group = $('f-group').value.trim().replace(/^\/+|\/+$/g, '');
   if (group) clip.group = group;
   const nfo = $('f-nfotype').value;
@@ -446,8 +493,23 @@ $('btn-browse').addEventListener('click', () => {
 });
 $('btn-browse-close').addEventListener('click', () => $('browser').close());
 $('f-input').addEventListener('change', probe);
-$('f-start').addEventListener('input', updateTimes);
-$('f-end').addEventListener('input', updateTimes);
+$('f-start').addEventListener('input', changeTime);
+$('f-end').addEventListener('input', changeTime);
+$('f-part').addEventListener('change', () => { state.rangeIndex = Number($('f-part').value); showRange(); });
+$('btn-add-part').addEventListener('click', () => {
+  if (state.ranges.length >= 100) return;
+  state.ranges.push({ start: '', end: '' });
+  state.rangeIndex = state.ranges.length - 1;
+  showRange();
+});
+$('btn-remove-part').addEventListener('click', () => {
+  if (state.ranges.length === 1) return;
+  state.ranges.splice(state.rangeIndex, 1);
+  state.rangeIndex = Math.min(state.rangeIndex, state.ranges.length - 1);
+  showRange();
+});
+$('btn-part-up').addEventListener('click', () => moveRange(-1));
+$('btn-part-down').addEventListener('click', () => moveRange(1));
 $('btn-prev-key').addEventListener('click', () => stepKeyframe(-1));
 $('btn-next-key').addEventListener('click', () => stepKeyframe(1));
 $('btn-preview-start').addEventListener('click', () => preview('start'));

@@ -451,22 +451,65 @@ func readBlocks(r io.ReaderAt, c *cluster) ([]block, error) {
 
 // Clip is the result of BuildClip.
 type Clip struct {
-	Parts       []layout.Part
-	ActualStart float64 // seconds in the source timeline
-	ActualEnd   float64
+	Parts        []layout.Part
+	ActualStart  float64 // seconds in the source timeline
+	ActualEnd    float64
+	ActualRanges []layout.TimeRange
 }
 
 // BuildClip lays out a clip of [start, end) seconds titled title.
 // The clip starts at the last keyframe at or before start.
 func (s *Source) BuildClip(r io.ReaderAt, start, end float64, title string) (*Clip, error) {
+	return s.BuildClips(r, []layout.TimeRange{{Start: start, End: end}}, title)
+}
+
+type clipCue struct {
+	time uint64
+	c    *cluster
+}
+
+// BuildClips lays out ranges from the same source in playback order.
+func (s *Source) BuildClips(r io.ReaderAt, ranges []layout.TimeRange, title string) (*Clip, error) {
+	if len(ranges) == 0 {
+		return nil, errors.New("mkv: no clip ranges")
+	}
+	var clusters []*cluster
+	var cues []clipCue
+	var duration uint64
+	clip := &Clip{}
+	for i, part := range ranges {
+		selected, origin, endT, err := s.cutRange(r, part.Start, part.End)
+		if err != nil {
+			return nil, fmt.Errorf("part %d: %w", i+1, err)
+		}
+		byOff := make(map[int64]*cluster, len(selected))
+		for _, c := range selected {
+			byOff[c.off] = c
+			c.timestamp = c.timestamp - origin + duration
+		}
+		for _, cp := range s.Cues {
+			if c, ok := byOff[cp.ClusterOff]; ok && cp.Time >= origin && cp.Time < endT {
+				cues = append(cues, clipCue{time: cp.Time - origin + duration, c: c})
+			}
+		}
+		clusters = append(clusters, selected...)
+		clip.ActualRanges = append(clip.ActualRanges, layout.TimeRange{Start: s.Seconds(origin), End: s.Seconds(endT)})
+		duration += endT - origin
+	}
+	clip.ActualStart, clip.ActualEnd = clip.ActualRanges[0].Start, clip.ActualRanges[0].End
+	clip.Parts = s.assemble(clusters, cues, duration, title)
+	return clip, nil
+}
+
+func (s *Source) cutRange(r io.ReaderAt, start, end float64) ([]*cluster, uint64, uint64, error) {
 	if end <= start {
-		return nil, fmt.Errorf("mkv: end %.3f is not after start %.3f", end, start)
+		return nil, 0, 0, fmt.Errorf("mkv: end %.3f is not after start %.3f", end, start)
 	}
 	startT, endT := s.Ticks(start), s.Ticks(end)
 	if s.Duration > 0 {
 		dur := uint64(s.Duration)
 		if startT >= dur {
-			return nil, fmt.Errorf("mkv: start %.3fs is at or past the end of the file (%.3fs)", start, s.DurationSeconds())
+			return nil, 0, 0, fmt.Errorf("mkv: start %.3fs is at or past the end of the file (%.3fs)", start, s.DurationSeconds())
 		}
 		endT = min(endT, dur)
 	}
@@ -476,19 +519,19 @@ func (s *Source) BuildClip(r io.ReaderAt, start, end float64, title string) (*Cl
 	}
 	key := s.Cues[ci]
 	if key.Time >= endT {
-		return nil, fmt.Errorf("mkv: start %.3fs is at or past the end of the file", start)
+		return nil, 0, 0, fmt.Errorf("mkv: start %.3fs is at or past the end of the file", start)
 	}
 
 	clusters, err := s.collectClusters(r, key.ClusterOff, endT)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 
 	// Filter the first and last clusters by block; all others are referenced whole.
 	first, last := clusters[0], clusters[len(clusters)-1]
 	firstBlocks, err := readBlocks(r, first)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	keep := s.keepFrom(firstBlocks, int64(key.Time))
 	if first == last {
@@ -502,14 +545,14 @@ func (s *Source) BuildClip(r io.ReaderAt, start, end float64, title string) (*Cl
 		first.body = blockParts(keep)
 	} else {
 		if first.body, err = rebasedParts(keep, origin); err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
 		first.timestamp = key.Time
 	}
 	if first != last {
 		lastBlocks, err := readBlocks(r, last)
 		if err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
 		last.body = blockParts(s.keepUntil(lastBlocks, int64(endT)))
 	}
@@ -520,12 +563,11 @@ func (s *Source) BuildClip(r io.ReaderAt, start, end float64, title string) (*Cl
 	}
 	for _, c := range clusters {
 		if int64(c.timestamp) < origin {
-			return nil, unsupported("cluster timestamps decrease at %d", c.off)
+			return nil, 0, 0, unsupported("cluster timestamps decrease at %d", c.off)
 		}
 	}
 
-	parts := s.assemble(clusters, origin, endT, title)
-	return &Clip{Parts: parts, ActualStart: s.Seconds(uint64(origin)), ActualEnd: s.Seconds(endT)}, nil
+	return clusters, uint64(origin), endT, nil
 }
 
 // collectClusters walks clusters from off until the one that contains endT.
@@ -633,14 +675,14 @@ var droppedInfo = map[uint32]bool{
 	0x4461: true, 0x7384: true, 0x6924: true, // DateUTC, SegmentFilename, ChapterTranslate
 }
 
-func (s *Source) assemble(clusters []*cluster, origin int64, endT uint64, title string) []layout.Part {
+func (s *Source) assemble(clusters []*cluster, cues []clipCue, duration uint64, title string) []layout.Part {
 	var info []byte
 	for _, c := range s.InfoChildren {
 		if !droppedInfo[c.ID] {
 			info = append(info, c.Raw...)
 		}
 	}
-	info = ebml.AppendFloat(info, ebml.IDDuration, float64(int64(endT)-origin))
+	info = ebml.AppendFloat(info, ebml.IDDuration, float64(duration))
 	info = ebml.AppendElement(info, ebml.IDTitle, []byte(title))
 	infoEl := ebml.AppendElement(nil, ebml.IDInfo, info)
 
@@ -653,28 +695,13 @@ func (s *Source) assemble(clusters []*cluster, origin int64, endT uint64, title 
 	tracksEl := ebml.AppendElement(nil, ebml.IDTracks, tracks)
 
 	for _, c := range clusters {
-		ts := ebml.AppendUint(nil, ebml.IDTimestamp, c.timestamp-uint64(origin))
+		ts := ebml.AppendUint(nil, ebml.IDTimestamp, c.timestamp)
 		bodyLen := partsLen(c.body)
 		h := ebml.AppendID(nil, ebml.IDCluster)
 		h = ebml.AppendSizeWidth(h, int64(len(ts))+bodyLen, 8)
 		c.newHeader = append(h, ts...)
 	}
 
-	// Cue points for the keyframes inside the clip, pointing at the new clusters.
-	byOff := make(map[int64]*cluster, len(clusters))
-	for _, c := range clusters {
-		byOff[c.off] = c
-	}
-	type cue struct {
-		time uint64
-		c    *cluster
-	}
-	var cues []cue
-	for _, cp := range s.Cues {
-		if c, ok := byOff[cp.ClusterOff]; ok && int64(cp.Time) >= origin && cp.Time < endT {
-			cues = append(cues, cue{cp.Time - uint64(origin), c})
-		}
-	}
 	cuesEl := func() []byte {
 		var pts []byte
 		for _, q := range cues {

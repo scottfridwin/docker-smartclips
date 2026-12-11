@@ -57,21 +57,24 @@ only need QEMU for the runtime stage's `apt-get`. go-fuse doesn't compile for 32
 ### How a clip is built
 
 1. `mkv.Open` reads the EBML header, `Info`, `Tracks` and `Cues` (found through the `SeekHead`).
-2. `BuildClip` picks the last video cue at or before the start and walks the clusters from there to
-   the one containing the end, reading only each cluster's header.
+2. `BuildClips` picks the last video cue at or before each part's start and walks the clusters from
+   there to the one containing its end, reading only each cluster's header.
 3. The clip is a new EBML header and `Segment` with a fresh `SeekHead`, `Info` (duration and title),
    the source `Tracks`, any `Attachments` (referenced) and new `Cues`, followed by the clusters.
-   Every cluster gets a new header with its timestamp shifted so the clip starts at 0; because block
+   Every cluster gets a new header with its timestamp shifted onto the combined timeline; because block
    timestamps are relative to their cluster, block data is referenced unchanged. The first cluster
    drops blocks before the keyframe (and open-GOP leading frames, which can't be decoded); if it
    started before the keyframe, its blocks' 2-byte relative timestamps are rewritten. The last
    cluster drops video from the first frame (in decode order) at or after the end, and other
    tracks' blocks at or after the end.
 4. The layout is saved in `<cache>/index/<key>.json`. The key covers the source's path, size and
-   modification time and the clip's range and name, so a replaced source gets a new layout.
+   modification time and the clip's ranges and name, so a replaced source gets a new layout.
 
 Files that can't be clipped this way (not Matroska, no cues, unknown-size clusters, encrypted
-blocks) fall back to `ffmpeg -c copy` into `<cache>/remux/`.
+blocks) fall back to `ffmpeg -c copy` into `<cache>/remux/`. For multipart clips, the engine first
+remuxes the whole source to a temporary Matroska file, builds the combined layout against that
+file, then materializes only the resulting clip. This requires temporary space for the full source;
+if the remuxed source still cannot be indexed, the build fails rather than publishing a broken join.
 
 ## Continuous integration and releases
 

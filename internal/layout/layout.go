@@ -34,6 +34,12 @@ type FileID struct {
 	ModTime int64  `json:"mtime"` // unix nanoseconds
 }
 
+// TimeRange is a half-open interval in seconds on the source timeline.
+type TimeRange struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+}
+
 // Stat returns the current FileID of path.
 func Stat(path string) (FileID, error) {
 	info, err := os.Stat(path)
@@ -59,13 +65,14 @@ type Layout struct {
 	Origin  FileID `json:"origin"` // media file the clip is cut from
 	Data    FileID `json:"data"`   // file the byte ranges refer to
 	// Requested and actual clip bounds in seconds of the origin's timeline.
-	Start       float64 `json:"start"`
-	End         float64 `json:"end"`
-	ActualStart float64 `json:"actual_start"`
-	ActualEnd   float64 `json:"actual_end"`
-	Size        int64   `json:"size"`
-	Built       int64   `json:"built"` // unix nanoseconds; the clip's mtime
-	Parts       []Part  `json:"parts"`
+	Start        float64     `json:"start"`
+	End          float64     `json:"end"`
+	ActualStart  float64     `json:"actual_start"`
+	ActualEnd    float64     `json:"actual_end"`
+	ActualRanges []TimeRange `json:"actual_ranges,omitempty"`
+	Size         int64       `json:"size"`
+	Built        int64       `json:"built"` // unix nanoseconds; the clip's mtime
+	Parts        []Part      `json:"parts"`
 
 	offsets []int64 // start offset of each part
 }

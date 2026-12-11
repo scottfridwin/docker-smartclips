@@ -44,6 +44,8 @@ cat > "$WORK/data/clips.json" <<'JSON'
 [
   {"input": "sample.mkv", "output": "Byte range", "group": "E2E", "start": 5.5, "end": 17,
    "nfo_type": "musicvideo", "metadata": {"title": "Byte range", "year": 2024}},
+  {"input": "sample.mkv", "output": "Multipart", "group": "E2E", "start": 0, "end": 5,
+   "segments": [{"start": 15, "end": 20}]},
   {"input": "sample.mp4", "output": "Remuxed", "group": "E2E", "start": 4, "end": 10},
   {"input": "../../etc/passwd", "output": "Escape", "start": 0, "end": 5}
 ]
@@ -52,17 +54,20 @@ JSON
 log "mount"
 start_mount
 wait_for "clips" test -f "$WORK/mnt/library/E2E/Byte range.mkv" -a -f "$WORK/mnt/library/E2E/Remuxed.mkv"
+wait_for "multipart clip" test -f "$WORK/mnt/library/E2E/Multipart.mkv"
 ls -la "$WORK/mnt/library/E2E"
 [[ -f "$WORK/mnt/library/E2E/Byte range.nfo" ]] || fail "no NFO"
 [[ ! -e "$WORK/mnt/library/Escape.mkv" ]] || fail "invalid clip was mounted"
 wait_for "status file" jq -e '.Escape.state == "error"' "$WORK/cache/status.json"
+wait_for "multipart status" jq -e '."E2E/Multipart".state == "ready"' "$WORK/cache/status.json"
 [[ $(jq -r '."E2E/Byte range".kind' "$WORK/cache/status.json") == mkv ]] || fail "byte-range clip was not served by reference"
+[[ $(jq -r '."E2E/Multipart".kind' "$WORK/cache/status.json") == mkv ]] || fail "multipart clip was not served by reference"
 [[ $(jq -r '."E2E/Remuxed".kind' "$WORK/cache/status.json") == remux ]] || fail "mp4 clip was not remuxed"
 uid=$(docker exec "$MOUNT" awk '/^Uid:/{print $2, $3}' /proc/1/status)
 [[ $uid == "$UID_ $UID_" ]] || fail "mount service still runs as $uid"
 
 log "decode and compare with the source"
-for clip in "Byte range" "Remuxed"; do
+for clip in "Byte range" "Multipart" "Remuxed"; do
   tool ffmpeg -nostdin -v error -xerror -i "/w/mnt/library/E2E/$clip.mkv" -map 0:v -map 0:a -f null - \
     || fail "$clip does not decode"
 done
@@ -73,6 +78,10 @@ for off in 1 6; do
   b=$(frames /w/media/sample.mkv "$(awk "BEGIN{print $origin + $off}")")
   [[ -n $a && $a == "$b" ]] || fail "frames at +${off}s differ from the source"
 done
+second=$(jq -r '."E2E/Multipart".actual_ranges[1].start' "$WORK/cache/status.json")
+a=$(frames "/w/mnt/library/E2E/Multipart.mkv" 6)
+b=$(frames /w/media/sample.mkv "$(awk "BEGIN{print $second + 1}")")
+[[ -n $a && $a == "$b" ]] || fail "multipart second part differs from the source"
 echo "frames match the source"
 
 log "crash recovery"

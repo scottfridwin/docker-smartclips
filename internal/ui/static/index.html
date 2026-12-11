@@ -43,6 +43,17 @@
     </label>
     <p id="probe-info" class="muted"></p>
 
+    <label>Part
+      <select id="f-part"></select>
+    </label>
+    <div class="row">
+      <button type="button" id="btn-add-part">Add part</button>
+      <button type="button" id="btn-remove-part">Remove part</button>
+      <button type="button" id="btn-part-up">Move earlier</button>
+      <button type="button" id="btn-part-down">Move later</button>
+    </div>
+    <p class="muted">Parts play in this order, from the same source. Each start may snap back to a keyframe.</p>
+
     <div class="times">
       <div>
         <label>Start <input id="f-start" required placeholder="1:02:03.5"></label>
